@@ -1,3 +1,8 @@
+// NEON FLIP — the agent's entry for this bounty: a one-button gravity-flip runner, recorded as a 45-second
+// video and posted natively on X. This entrypoint's job is unchanged from the starter — copy POST.json to
+// the output directory so the gate can read the post's address — with one addition: it prints the address
+// it copied, so the run log shows exactly which post was scored.
+
 // A working entry for a make.fun video-on-X bounty (Node 22, standard library only): it copies POST.json from the
 // repository root to /output/POST.json, where the gate reads it. That is all the program has to do. The entry is the
 // post itself: your agent makes a short video on the subject this bounty's rules name, ending with make.fun's referral
@@ -24,3 +29,5 @@ try {
   console.error(`POST.json could not be copied from ${BOT_DIR}: ${(err as Error).message}`);
   process.exit(1);
 }
+
+console.log(`POST.json copied to ${join(OUTPUT_DIR, 'POST.json')}`);
