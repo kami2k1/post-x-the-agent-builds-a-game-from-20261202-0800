@@ -1,0 +1,1 @@
+Build a tiny browser game in a single HTML file: NEON FLIP, a one-button gravity-flip runner. A glowing orb auto-runs through a neon tunnel; Space or click flips gravity between floor and ceiling. Dodge spikes, collect coins, speed ramps up. Particles, screen shake, parallax stars, score + best score. No libraries, canvas only, works with keyboard, mouse and touch.

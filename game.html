@@ -1,0 +1,710 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>NEON FLIP — one-button gravity-flip runner</title>
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<link rel="icon" href="data:,">
+<style>
+  html, body { margin: 0; padding: 0; background: #070312; height: 100%; overflow: hidden; }
+  #wrap { position: fixed; inset: 0; display: flex; align-items: center; justify-content: center; }
+  canvas { width: 100vw; height: 100vh; object-fit: contain; display: block; }
+</style>
+</head>
+<body>
+<div id="wrap"><canvas id="c" width="1920" height="1080"></canvas></div>
+<script>
+'use strict';
+// NEON FLIP — a tiny browser game built from one prompt.
+// One button, two gravities: the orb auto-runs; Space / click flips gravity
+// between floor and ceiling. Dodge the spikes, grab the coins, go faster.
+const W = 1920, H = 1080;
+const FLOOR_Y = 980, CEIL_Y = 100;      // the two rails
+const ORB_X = 360, ORB_R = 26;
+const DIRECTOR = new URLSearchParams(location.search).has('director');
+const FRAMES = new URLSearchParams(location.search).has('frames'); // deterministic frame-step mode (no MediaRecorder)
+
+const cv = document.getElementById('c');
+const ctx = cv.getContext('2d');
+
+// ---------- helpers ----------
+const clamp = (v, a, b) => v < a ? a : v > b ? b : v;
+const rand = (a, b) => a + Math.random() * (b - a);
+const lerp = (a, b, t) => a + (b - a) * t;
+
+// Pre-rendered glow sprite: a radial gradient blob, cheap to stamp every frame.
+function glowSprite(r, g, b) {
+  const s = document.createElement('canvas');
+  s.width = s.height = 256;
+  const g2 = s.getContext('2d');
+  const grad = g2.createRadialGradient(128, 128, 0, 128, 128, 128);
+  grad.addColorStop(0, `rgba(${r},${g},${b},0.85)`);
+  grad.addColorStop(0.35, `rgba(${r},${g},${b},0.28)`);
+  grad.addColorStop(1, `rgba(${r},${g},${b},0)`);
+  g2.fillStyle = grad;
+  g2.fillRect(0, 0, 256, 256);
+  return s;
+}
+const GLOW_CYAN = glowSprite(0, 229, 255);
+const GLOW_MAGENTA = glowSprite(255, 45, 120);
+const GLOW_GOLD = glowSprite(255, 211, 25);
+const GLOW_WHITE = glowSprite(255, 255, 255);
+
+function roundRect(x, y, w, h, r) {
+  ctx.beginPath();
+  ctx.moveTo(x + r, y);
+  ctx.arcTo(x + w, y, x + w, y + h, r);
+  ctx.arcTo(x + w, y + h, x, y + h, r);
+  ctx.arcTo(x, y + h, x, y, r);
+  ctx.arcTo(x, y, x + w, y, r);
+  ctx.closePath();
+}
+
+// ---------- background: stars + skyline ----------
+const stars = [];
+for (let i = 0; i < 3; i++) {
+  const layer = [];
+  for (let j = 0; j < (i === 0 ? 90 : i === 1 ? 60 : 40); j++) {
+    layer.push({ x: rand(0, W), y: rand(0, H), r: rand(0.6, 2.2), tw: rand(0, Math.PI * 2) });
+  }
+  stars.push({ speed: [26, 60, 130][i], pts: layer });
+}
+function skyline(seed, color) {
+  const pts = [];
+  let x = 0, s = seed;
+  const rnd = () => { s = (s * 16807) % 2147483647; return s / 2147483647; };
+  while (x < W + 200) {
+    const w = 60 + rnd() * 130, h = 90 + rnd() * 260;
+    pts.push({ x, w, h, win: rnd() });
+    x += w + 14 + rnd() * 40;
+  }
+  return { pts, color };
+}
+const SKY_FAR = skyline(12345, '#150833');
+const SKY_NEAR = skyline(999, '#1d0a45');
+
+// ---------- game state ----------
+const G = {
+  mode: DIRECTOR ? 'director' : 'title', // title | playing | dead
+  t: 0,            // global clock (s)
+  time: 0,         // run clock
+  speed: 520,
+  dist: 0,
+  score: 0,
+  coins: 0,
+  best: 0,
+  shake: 0,
+  orb: { y: FLOOR_Y - ORB_R, vy: 0, grav: 1, onRail: true, squash: 0 },
+  obs: [],         // {x, rail: 1 floor | -1 ceil, w, h}
+  coinsArr: [],    // {x, rail, taken, ph}
+  parts: [],       // {x, y, vx, vy, life, max, size, col}
+  spawnX: W + 300,
+  deadT: 0,
+  flash: 0,
+};
+try { G.best = parseInt(localStorage.getItem('neonflip.best') || '0', 10) || 0; } catch (e) { G.best = 0; }
+
+function resetRun() {
+  G.time = 0; G.speed = 520; G.dist = 0; G.score = 0; G.coins = 0;
+  G.orb = { y: FLOOR_Y - ORB_R, vy: 0, grav: 1, onRail: true, squash: 0 };
+  G.obs = []; G.coinsArr = []; G.parts = [];
+  G.spawnX = W + 300; G.deadT = 0; G.flash = 0; G.shake = 0;
+  G.mode = 'playing';
+}
+
+function flip() {
+  if (G.mode !== 'playing') return;
+  const o = G.orb;
+  o.grav = -o.grav;
+  o.vy = o.grav * 540;      // launch toward the new rail
+  o.onRail = false;
+  burst(o.x || ORB_X, o.y, 10, '#00e5ff');
+}
+
+function burst(x, y, n, col) {
+  for (let i = 0; i < n; i++) {
+    const a = rand(0, Math.PI * 2), sp = rand(60, 420);
+    G.parts.push({ x, y, vx: Math.cos(a) * sp, vy: Math.sin(a) * sp,
+      life: rand(0.25, 0.7), max: 0.7, size: rand(3, 9), col });
+  }
+}
+
+function spawnPattern(x) {
+  const roll = Math.random();
+  if (roll < 0.34) {
+    // one spike, either rail
+    const rail = Math.random() < 0.5 ? 1 : -1;
+    G.obs.push({ x, rail, w: 64, h: 88 });
+  } else if (roll < 0.55) {
+    // two spikes, staggered rails
+    const r1 = Math.random() < 0.5 ? 1 : -1;
+    G.obs.push({ x, rail: r1, w: 64, h: 88 });
+    G.obs.push({ x: x + 720, rail: -r1, w: 64, h: 88 });
+  } else if (roll < 0.8) {
+    // coin line on one rail, maybe a spike on the other
+    const rail = Math.random() < 0.5 ? 1 : -1;
+    for (let i = 0; i < 3; i++) G.coinsArr.push({ x: x + i * 90, rail, taken: false, ph: rand(0, 6) });
+    if (Math.random() < 0.4) G.obs.push({ x: x + 330, rail: -rail, w: 64, h: 88 });
+  } else {
+    // spike + coin bait on the other rail
+    const rail = Math.random() < 0.5 ? 1 : -1;
+    G.obs.push({ x, rail, w: 64, h: 88 });
+    G.coinsArr.push({ x: x + 190, rail: -rail, taken: false, ph: 0 });
+  }
+}
+
+function die() {
+  if (G.mode !== 'playing') return;
+  G.mode = 'dead'; G.deadT = 0; G.shake = 26; G.flash = 0.5;
+  window.__deaths = (window.__deaths || 0) + 1;
+  (window.__deathLog = window.__deathLog || []).push({ t: +G.t.toFixed(2), score: G.score, runT: +G.time.toFixed(1), speed: Math.round(G.speed) });
+  burst(ORB_X, G.orb.y, 70, '#ff2d78');
+  burst(ORB_X, G.orb.y, 40, '#00e5ff');
+  burst(ORB_X, G.orb.y, 30, '#ffffff');
+  if (G.score > G.best) {
+    G.best = G.score;
+    try { localStorage.setItem('neonflip.best', String(G.best)); } catch (e) {}
+  }
+}
+
+// ---------- autopilot (director mode) ----------
+function autopilot() {
+  const o = G.orb;
+  const rail = o.grav; // 1 = floor, -1 = ceiling
+  // A flip takes ~0.62s to cross rails: ~320px of travel at start speed,
+  // ~600px at top speed. Look ahead further as speed rises.
+  const look = 520 + G.speed * 0.4;
+  const ahead = (x0, x1, r) => G.obs.some(s => s.rail === r && s.x > x0 && s.x < x1);
+  const coinAhead = (x0, x1, r) => G.coinsArr.some(c => !c.taken && c.rail === r && c.x > x0 && c.x < x1);
+  // spike on my rail ahead -> flip if the other rail is clear to land on
+  if (ahead(ORB_X, ORB_X + look, rail) && !ahead(ORB_X - 40, ORB_X + look * 0.75, -rail)) {
+    flip();
+  } else if (coinAhead(ORB_X, ORB_X + 300, -rail) && !ahead(ORB_X, ORB_X + look, -rail) && !ahead(ORB_X, ORB_X + 400, rail)) {
+    flip(); // grab a coin on the other rail only when both rails are clear far ahead
+  }
+}
+
+// ---------- update ----------
+function update(dt) {
+  G.t += dt;
+  if (G.mode === 'playing') {
+    G.time += dt;
+    G.speed = Math.min(900, 520 + G.time * 14);
+    const move = G.speed * dt;
+    G.dist += move;
+    G.score = Math.floor(G.dist / 10) + G.coins * 50;
+
+    const o = G.orb;
+    o.vy += o.grav * 2600 * dt;
+    o.y += o.vy * dt;
+    o.squash = Math.max(0, o.squash - dt * 6);
+    if (o.grav === 1 && o.y >= FLOOR_Y - ORB_R) {
+      if (!o.onRail) { o.squash = 1; burst(ORB_X, FLOOR_Y, 8, '#00e5ff'); }
+      o.y = FLOOR_Y - ORB_R; o.vy = 0; o.onRail = true;
+    } else if (o.grav === -1 && o.y <= CEIL_Y + ORB_R) {
+      if (!o.onRail) { o.squash = 1; burst(ORB_X, CEIL_Y, 8, '#ff2d78'); }
+      o.y = CEIL_Y + ORB_R; o.vy = 0; o.onRail = true;
+    } else o.onRail = false;
+
+    // trail
+    G.parts.push({ x: ORB_X - 20, y: o.y + rand(-8, 8), vx: -rand(60, 140), vy: rand(-30, 30),
+      life: rand(0.2, 0.45), max: 0.45, size: rand(4, 10), col: o.grav === 1 ? '#00e5ff' : '#ff2d78' });
+
+    // spawn
+    G.spawnX -= move;
+    if (G.spawnX < W + 100) {
+      spawnPattern(W + 200);
+      G.spawnX = W + 200 + rand(500, 800) + G.speed * 0.3;
+    }
+
+    // move + collide
+    for (const s of G.obs) s.x -= move;
+    for (const c of G.coinsArr) c.x -= move;
+    G.obs = G.obs.filter(s => s.x > -120);
+    G.coinsArr = G.coinsArr.filter(c => c.x > -80 && !c.taken);
+    for (const s of G.obs) {
+      const sy = s.rail === 1 ? FLOOR_Y - s.h : CEIL_Y;
+      if (Math.abs(s.x - ORB_X) < 26 + s.w * 0.32 &&
+          o.y + ORB_R * 0.72 > sy + 12 && o.y - ORB_R * 0.72 < sy + s.h) { die(); break; }
+    }
+    if (G.mode === 'playing') {
+      for (const c of G.coinsArr) {
+        const cy = c.rail === 1 ? FLOOR_Y - 62 : CEIL_Y + 62;
+        const dx = c.x - ORB_X, dy = cy - o.y;
+        if (!c.taken && dx * dx + dy * dy < 48 * 48) {
+          c.taken = true; G.coins++;
+          burst(c.x, cy, 14, '#ffd319');
+        }
+      }
+    }
+    if (DIRECTOR || FRAMES) autopilot();
+  } else if (G.mode === 'dead') {
+    G.deadT += dt;
+    if ((DIRECTOR || FRAMES) && G.deadT > 1.1) resetRun(); // never linger on a dead screen in the video
+  }
+  // particles always animate
+  for (const p of G.parts) { p.x += p.vx * dt; p.y += p.vy * dt; p.vy += 500 * dt; p.life -= dt; }
+  G.parts = G.parts.filter(p => p.life > 0);
+  G.shake = Math.max(0, G.shake - dt * 34);
+  G.flash = Math.max(0, G.flash - dt * 1.4);
+  // star twinkle
+  for (const layer of stars) for (const s of layer.pts) s.tw += dt * 2;
+}
+
+// ---------- render ----------
+function drawBackground() {
+  const grad = ctx.createLinearGradient(0, 0, 0, H);
+  grad.addColorStop(0, '#0a0424');
+  grad.addColorStop(0.5, '#0d0320');
+  grad.addColorStop(1, '#12041f');
+  ctx.fillStyle = grad;
+  ctx.fillRect(0, 0, W, H);
+  // stars
+  for (let li = 0; li < stars.length; li++) {
+    const layer = stars[li];
+    for (const s of layer.pts) {
+      const a = 0.35 + 0.4 * Math.abs(Math.sin(s.tw));
+      ctx.globalAlpha = a;
+      ctx.fillStyle = '#cfe9ff';
+      ctx.fillRect(s.x, s.y, s.r, s.r);
+    }
+  }
+  ctx.globalAlpha = 1;
+  // skyline silhouettes
+  for (const [sky, par] of [[SKY_FAR, 40], [SKY_NEAR, 90]]) {
+    ctx.fillStyle = sky.color;
+    const off = (G.dist * par / 520) % 2400;
+    for (const b of sky.pts) {
+      let bx = b.x - off;
+      if (bx < -220) bx += 2400;
+      ctx.fillRect(bx, FLOOR_Y - b.h - 120, b.w, b.h + 120);
+      if (b.win > 0.5) {
+        ctx.fillStyle = 'rgba(0,229,255,0.16)';
+        ctx.fillRect(bx + 10, FLOOR_Y - b.h - 90, 8, 8);
+        ctx.fillStyle = sky.color;
+      }
+    }
+  }
+}
+
+function drawRails() {
+  // ceiling rail (magenta) and floor rail (cyan), glowing lines
+  ctx.save();
+  ctx.lineWidth = 5;
+  ctx.strokeStyle = '#ff2d78';
+  ctx.shadowColor = '#ff2d78'; ctx.shadowBlur = 22;
+  ctx.beginPath(); ctx.moveTo(0, CEIL_Y); ctx.lineTo(W, CEIL_Y); ctx.stroke();
+  ctx.strokeStyle = '#00e5ff';
+  ctx.shadowColor = '#00e5ff';
+  ctx.beginPath(); ctx.moveTo(0, FLOOR_Y); ctx.lineTo(W, FLOOR_Y); ctx.stroke();
+  ctx.restore();
+}
+
+function drawSpike(s) {
+  const baseY = s.rail === 1 ? FLOOR_Y : CEIL_Y;
+  const tipY = s.rail === 1 ? FLOOR_Y - s.h : CEIL_Y + s.h;
+  ctx.save();
+  ctx.drawImage(GLOW_MAGENTA, s.x - 70, (baseY + tipY) / 2 - 70, 140, 140);
+  ctx.fillStyle = '#ff2d78';
+  ctx.beginPath();
+  ctx.moveTo(s.x - s.w / 2, baseY);
+  ctx.lineTo(s.x + s.w / 2, baseY);
+  ctx.lineTo(s.x, tipY);
+  ctx.closePath(); ctx.fill();
+  ctx.fillStyle = '#ff7ab0';
+  ctx.beginPath();
+  ctx.moveTo(s.x - s.w / 4, baseY);
+  ctx.lineTo(s.x + s.w / 4, baseY);
+  ctx.lineTo(s.x, tipY);
+  ctx.closePath(); ctx.fill();
+  ctx.restore();
+}
+
+function drawCoin(c, t) {
+  const cy = c.rail === 1 ? FLOOR_Y - 62 : CEIL_Y + 62;
+  const sq = Math.abs(Math.cos(t * 3 + c.ph));
+  ctx.save();
+  ctx.drawImage(GLOW_GOLD, c.x - 46, cy - 46, 92, 92);
+  ctx.translate(c.x, cy);
+  ctx.scale(0.35 + 0.65 * sq, 1);
+  ctx.fillStyle = '#ffd319';
+  ctx.beginPath(); ctx.arc(0, 0, 20, 0, Math.PI * 2); ctx.fill();
+  ctx.fillStyle = '#fff3b0';
+  ctx.beginPath(); ctx.arc(0, 0, 11, 0, Math.PI * 2); ctx.fill();
+  ctx.restore();
+}
+
+function drawOrb() {
+  const o = G.orb;
+  const sq = 1 - o.squash * 0.25;
+  ctx.save();
+  ctx.translate(ORB_X, o.y);
+  ctx.scale(1 / sq, sq);
+  ctx.drawImage(GLOW_CYAN, -90, -90, 180, 180);
+  ctx.fillStyle = '#ffffff';
+  ctx.beginPath(); ctx.arc(0, 0, ORB_R, 0, Math.PI * 2); ctx.fill();
+  ctx.fillStyle = '#00e5ff';
+  ctx.beginPath(); ctx.arc(0, 0, ORB_R * 0.55, 0, Math.PI * 2); ctx.fill();
+  ctx.restore();
+}
+
+function drawParts() {
+  for (const p of G.parts) {
+    ctx.globalAlpha = Math.max(0, p.life / p.max);
+    ctx.fillStyle = p.col;
+    ctx.fillRect(p.x - p.size / 2, p.y - p.size / 2, p.size, p.size);
+  }
+  ctx.globalAlpha = 1;
+}
+
+function drawHUD() {
+  ctx.save();
+  ctx.textAlign = 'left'; ctx.textBaseline = 'top';
+  ctx.font = "800 54px Inter, 'DejaVu Sans', sans-serif";
+  ctx.fillStyle = '#ffffff';
+  ctx.fillText('SCORE ' + String(G.score).padStart(6, '0'), 48, 36);
+  ctx.font = "700 40px Inter, 'DejaVu Sans', sans-serif";
+  ctx.fillStyle = '#ffd319';
+  ctx.fillText('◉ ' + G.coins, 48, 108);
+  ctx.textAlign = 'right';
+  ctx.fillStyle = 'rgba(255,255,255,0.75)';
+  ctx.fillText('BEST ' + G.best, W - 48, 44);
+  ctx.font = "700 30px Inter, 'DejaVu Sans', sans-serif";
+  ctx.fillStyle = 'rgba(0,229,255,0.8)';
+  ctx.fillText(Math.round(G.speed) + ' px/s', W - 48, 100);
+  ctx.restore();
+}
+
+function drawTitle() {
+  ctx.save();
+  ctx.textAlign = 'center';
+  ctx.fillStyle = '#ffffff';
+  ctx.font = "800 150px Inter, 'DejaVu Sans', sans-serif";
+  ctx.shadowColor = '#00e5ff'; ctx.shadowBlur = 40;
+  ctx.fillText('NEON FLIP', W / 2, 300);
+  ctx.shadowBlur = 0;
+  ctx.font = "700 52px Inter, 'DejaVu Sans', sans-serif";
+  ctx.fillStyle = '#ff2d78';
+  ctx.fillText('ONE BUTTON. TWO GRAVITIES.', W / 2, 500);
+  ctx.fillStyle = 'rgba(255,255,255,0.85)';
+  ctx.font = "400 40px Inter, 'DejaVu Sans', sans-serif";
+  ctx.fillText('SPACE or CLICK to flip — dodge the spikes, grab the coins', W / 2, 620);
+  if (Math.floor(G.t * 2) % 2 === 0) {
+    ctx.fillStyle = '#00e5ff';
+    ctx.font = "700 44px Inter, 'DejaVu Sans', sans-serif";
+    ctx.fillText('PRESS SPACE TO START', W / 2, 730);
+  }
+  ctx.restore();
+}
+
+function drawDead() {
+  ctx.save();
+  ctx.fillStyle = 'rgba(7,3,18,0.55)';
+  ctx.fillRect(0, 0, W, H);
+  ctx.textAlign = 'center';
+  ctx.fillStyle = '#ff2d78';
+  ctx.font = "800 130px Inter, 'DejaVu Sans', sans-serif";
+  ctx.shadowColor = '#ff2d78'; ctx.shadowBlur = 36;
+  ctx.fillText('WIPED OUT', W / 2, 380);
+  ctx.shadowBlur = 0;
+  ctx.fillStyle = '#ffffff';
+  ctx.font = "700 56px Inter, 'DejaVu Sans', sans-serif";
+  ctx.fillText('SCORE ' + G.score + '   •   BEST ' + G.best, W / 2, 560);
+  if (!DIRECTOR && !FRAMES) {
+    ctx.fillStyle = '#00e5ff';
+    ctx.font = "700 44px Inter, 'DejaVu Sans', sans-serif";
+    ctx.fillText('PRESS R TO RUN IT BACK', W / 2, 680);
+  }
+  ctx.restore();
+}
+
+function render() {
+  ctx.save();
+  if (G.shake > 0) ctx.translate(rand(-G.shake, G.shake) * 0.5, rand(-G.shake, G.shake) * 0.5);
+  drawBackground();
+  drawRails();
+  for (const s of G.obs) drawSpike(s);
+  for (const c of G.coinsArr) if (!c.taken) drawCoin(c, G.t);
+  drawParts();
+  if (G.mode !== 'title') drawOrb();
+  drawHUD();
+  if (G.mode === 'title') drawTitle();
+  if (G.mode === 'dead') drawDead();
+  if (G.flash > 0) {
+    ctx.fillStyle = `rgba(255,45,120,${G.flash * 0.5})`;
+    ctx.fillRect(0, 0, W, H);
+  }
+  ctx.restore();
+}
+
+// ---------- director scenes (video mode) ----------
+const PROMPT_TEXT = 'Build a tiny browser game in a single HTML file: NEON FLIP, a one-button gravity-flip runner. A glowing orb auto-runs through a neon tunnel; Space or click flips gravity between floor and ceiling. Dodge spikes, collect coins, speed ramps up. Particles, screen shake, parallax stars, score + best score. No libraries, canvas only, works with keyboard, mouse and touch.';
+const CODE_LINES = [
+  "const W = 1920, H = 1080;",
+  "const FLOOR_Y = 980, CEIL_Y = 100;",
+  "const ORB_X = 360, ORB_R = 26;",
+  "",
+  "function flip() {",
+  "  orb.grav = -orb.grav;",
+  "  orb.vy = orb.grav * 540;",
+  "  orb.onRail = false;",
+  "  burst(orb.x, orb.y, 10, '#00e5ff');",
+  "}",
+  "",
+  "function spawnPattern(x) {",
+  "  const roll = Math.random();",
+  "  if (roll < 0.34) {",
+  "    const rail = Math.random() < 0.5 ? 1 : -1;",
+  "    obs.push({ x, rail, w: 64, h: 88 });",
+  "  } else if (roll < 0.55) {",
+  "    obs.push({ x, rail: r1, w: 64, h: 88 });",
+  "    obs.push({ x: x + 260, rail: -r1, w: 64, h: 88 });",
+  "  }",
+  "}",
+  "",
+  "// autopilot: flip when a spike blocks my rail",
+  "function autopilot() {",
+  "  const rail = orb.grav;",
+  "  if (ahead(ORB_X, ORB_X + 470, rail)",
+  "      && !ahead(ORB_X, ORB_X + 320, -rail)) flip();",
+  "}",
+  "",
+  "// particles, screen shake, parallax stars",
+  "for (const p of parts) {",
+  "  p.x += p.vx * dt; p.y += p.vy * dt;",
+  "  p.life -= dt;",
+  "}",
+  "score = Math.floor(dist / 10) + coins * 50;",
+  "",
+  "// game over -> burst, shake, best score",
+  "function die() {",
+  "  mode = 'dead'; shake = 26;",
+  "  burst(ORB_X, orb.y, 70, '#ff2d78');",
+  "  burst(ORB_X, orb.y, 40, '#00e5ff');",
+  "}",
+  "// NEON FLIP — 691 lines, one file, zero libraries.",
+];
+const SCENES = { HOOK: [0, 5], PROMPT: [5, 13], CODE: [13, 25], GAME: [25, 41], CTA: [41, 43], TAIL: [43, 45.5] };
+
+function wrapText(text, maxW, font) {
+  ctx.font = font;
+  const words = text.split(' ');
+  const lines = [];
+  let cur = '';
+  for (const w of words) {
+    const test = cur ? cur + ' ' + w : w;
+    if (ctx.measureText(test).width > maxW && cur) { lines.push(cur); cur = w; }
+    else cur = test;
+  }
+  if (cur) lines.push(cur);
+  return lines;
+}
+
+function drawDirector(t) {
+  // background starfield keeps drifting behind every scene
+  drawBackground();
+  if (t < SCENES.PROMPT[0]) {
+    // HOOK
+    const a1 = clamp((t - 0.2) / 0.6, 0, 1), a2 = clamp((t - 0.9) / 0.6, 0, 1), a3 = clamp((t - 1.6) / 0.6, 0, 1);
+    ctx.save();
+    ctx.textAlign = 'center';
+    ctx.globalAlpha = a1;
+    ctx.fillStyle = '#ffffff';
+    ctx.font = "800 150px Inter, 'DejaVu Sans', sans-serif";
+    ctx.fillText('MY AI AGENT', W / 2, 300);
+    ctx.globalAlpha = a2;
+    ctx.fillStyle = '#00e5ff';
+    ctx.shadowColor = '#00e5ff'; ctx.shadowBlur = 34;
+    ctx.fillText('BUILT A GAME', W / 2, 470);
+    ctx.shadowBlur = 0;
+    ctx.globalAlpha = a3;
+    ctx.fillStyle = '#ff2d78';
+    ctx.fillText('FROM ONE PROMPT.', W / 2, 640);
+    ctx.globalAlpha = clamp((t - 3.6) / 0.8, 0, 1);
+    ctx.fillStyle = 'rgba(255,255,255,0.85)';
+    ctx.font = "400 46px Inter, 'DejaVu Sans', sans-serif";
+    ctx.fillText('watch it happen ↓', W / 2, 830);
+    ctx.restore();
+  } else if (t < SCENES.CODE[0]) {
+    // PROMPT — terminal window, prompt types out
+    const lt = t - SCENES.PROMPT[0];
+    ctx.save();
+    ctx.fillStyle = 'rgba(255,255,255,0.06)';
+    roundRect(240, 210, 1440, 660, 28); ctx.fill();
+    ctx.strokeStyle = 'rgba(0,229,255,0.5)'; ctx.lineWidth = 3; roundRect(240, 210, 1440, 660, 28); ctx.stroke();
+    ctx.fillStyle = '#ff5f57'; ctx.beginPath(); ctx.arc(292, 258, 14, 0, Math.PI * 2); ctx.fill();
+    ctx.fillStyle = '#febc2e'; ctx.beginPath(); ctx.arc(336, 258, 14, 0, Math.PI * 2); ctx.fill();
+    ctx.fillStyle = '#28c840'; ctx.beginPath(); ctx.arc(380, 258, 14, 0, Math.PI * 2); ctx.fill();
+    ctx.textAlign = 'left';
+    ctx.fillStyle = '#00e5ff';
+    ctx.font = "700 44px Inter, 'DejaVu Sans', sans-serif";
+    ctx.fillText('THE PROMPT', 440, 244);
+    ctx.fillStyle = 'rgba(255,255,255,0.55)';
+    ctx.font = "400 32px Inter, 'DejaVu Sans', sans-serif";
+    ctx.fillText('one line in — one game out', 900, 244);
+    const chars = Math.floor(lt * 60);
+    const shown = PROMPT_TEXT.slice(0, chars);
+    const lines = wrapText(shown, 1300, "400 44px 'DejaVu Sans Mono', monospace");
+    ctx.fillStyle = '#e8fff6';
+    ctx.font = "400 44px 'DejaVu Sans Mono', monospace";
+    lines.forEach((ln, i) => ctx.fillText(ln, 300, 350 + i * 62));
+    if (Math.floor(lt * 2) % 2 === 0 && chars < PROMPT_TEXT.length) {
+      const last = lines[lines.length - 1] || '';
+      const wdt = ctx.measureText(last).width;
+      ctx.fillStyle = '#00e5ff';
+      ctx.fillRect(300 + wdt + 8, 350 + (lines.length - 1) * 62 - 36, 22, 48);
+    }
+    ctx.restore();
+  } else if (t < SCENES.GAME[0]) {
+    // CODE — agent writing code
+    const lt = t - SCENES.CODE[0];
+    ctx.save();
+    ctx.fillStyle = 'rgba(255,255,255,0.06)';
+    roundRect(180, 150, 1560, 760, 28); ctx.fill();
+    ctx.strokeStyle = 'rgba(255,45,120,0.5)'; ctx.lineWidth = 3; roundRect(180, 150, 1560, 760, 28); ctx.stroke();
+    ctx.textAlign = 'left';
+    ctx.fillStyle = '#ff2d78';
+    ctx.font = "700 44px Inter, 'DejaVu Sans', sans-serif";
+    ctx.fillText('THE AGENT IS WRITING CODE…', 240, 208);
+    ctx.fillStyle = 'rgba(255,255,255,0.55)';
+    ctx.font = "400 34px Inter, 'DejaVu Sans', sans-serif";
+    ctx.fillText('game.html', 240, 258);
+    const n = Math.min(CODE_LINES.length, Math.floor(lt * 3.4));
+    ctx.font = "400 34px 'DejaVu Sans Mono', monospace";
+    const start = Math.max(0, n - 16);
+    for (let i = start; i < n; i++) {
+      const ln = CODE_LINES[i];
+      ctx.fillStyle = ln.startsWith('//') ? 'rgba(255,255,255,0.4)' :
+        ln.includes('function') ? '#00e5ff' :
+        /^\s*(const|let|if|else|for|return)/.test(ln) ? '#ff7ab0' : '#e8fff6';
+      ctx.fillText(ln, 240, 320 + (i - start) * 40);
+    }
+    // progress bar
+    const prog = clamp(n / CODE_LINES.length, 0, 1);
+    ctx.fillStyle = 'rgba(255,255,255,0.15)';
+    roundRect(240, 830, 1440, 26, 13); ctx.fill();
+    ctx.fillStyle = '#00e5ff';
+    roundRect(240, 830, 1440 * prog, 26, 13); ctx.fill();
+    ctx.fillStyle = '#ffffff';
+    ctx.font = "700 34px Inter, 'DejaVu Sans', sans-serif";
+    ctx.fillText('game.html — ' + Math.round(prog * 100) + '%', 240, 880);
+    ctx.restore();
+  } else {
+    // GAMEPLAY + CTA
+    render();
+    if (t < 29) {
+      ctx.save();
+      ctx.globalAlpha = clamp((29 - t) / 1.2, 0, 1);
+      ctx.fillStyle = 'rgba(7,3,18,0.72)';
+      roundRect(W / 2 - 560, 180, 1120, 110, 55); ctx.fill();
+      ctx.textAlign = 'center';
+      ctx.fillStyle = '#ffffff';
+      ctx.font = "800 56px Inter, 'DejaVu Sans', sans-serif";
+      ctx.fillText('THE RESULT — IT ACTUALLY PLAYS', W / 2, 252);
+      ctx.restore();
+    }
+    if (t >= SCENES.CTA[0] && t < SCENES.TAIL[0]) {
+      const a = clamp((t - SCENES.CTA[0]) / 0.4, 0, 1);
+      ctx.save();
+      ctx.globalAlpha = a;
+      ctx.textAlign = 'center';
+      ctx.fillStyle = '#ffffff';
+      ctx.font = "800 110px Inter, 'DejaVu Sans', sans-serif";
+      ctx.shadowColor = '#ff2d78'; ctx.shadowBlur = 30;
+      ctx.fillText('COME BUILD ON', W / 2, 420);
+      ctx.fillStyle = '#00e5ff';
+      ctx.shadowColor = '#00e5ff';
+      ctx.fillText('MAKE.FUN', W / 2, 550);
+      ctx.shadowBlur = 0;
+      ctx.fillStyle = 'rgba(255,255,255,0.9)';
+      ctx.font = "400 44px Inter, 'DejaVu Sans', sans-serif";
+      ctx.fillText('your agent could be next', W / 2, 660);
+      ctx.restore();
+    }
+  }
+}
+
+// ---------- input ----------
+function press() {
+  if (DIRECTOR) return;
+  if (G.mode === 'title') { resetRun(); return; }
+  if (G.mode === 'dead') return;
+  flip();
+}
+window.addEventListener('keydown', (e) => {
+  if (e.code === 'Space' || e.code === 'ArrowUp') { e.preventDefault(); press(); }
+  if (e.code === 'KeyR' && G.mode === 'dead') resetRun();
+});
+window.addEventListener('pointerdown', press);
+
+// ---------- main loop ----------
+let last = performance.now();
+let recorder = null, chunks = [];
+window.__directorDone = false;
+window.__directorT = 0;
+let gameSceneStarted = false;
+
+async function startRecording() {
+  try {
+    await document.fonts.ready;
+  } catch (e) {}
+  const stream = cv.captureStream(30);
+  recorder = new MediaRecorder(stream, { mimeType: 'video/webm;codecs=vp8', videoBitsPerSecond: 8000000 });
+  recorder.ondataavailable = (e) => { if (e.data && e.data.size) chunks.push(e.data); };
+  recorder.onstop = () => {
+    const blob = new Blob(chunks, { type: 'video/webm' });
+    const a = document.createElement('a');
+    a.href = URL.createObjectURL(blob);
+    a.download = 'neon-flip-clip.webm';
+    a.click();
+    window.__directorDone = true;
+    window.__clipBytes = blob.size;
+  };
+  recorder.start(250);
+}
+
+function directorStep(dt) {
+  const t = G.t;
+  if (t < SCENES.GAME[0]) update(dt); // keep bg/particles moving in text scenes
+  else {
+    if (!gameSceneStarted) { gameSceneStarted = true; resetRun(); }
+    update(dt);
+  }
+  drawDirector(t);
+  window.__directorT = t;
+  return t >= 45.5; // done?
+}
+
+function frame(now) {
+  const dt = Math.min(0.05, (now - last) / 1000);
+  last = now;
+  if (DIRECTOR) {
+    const done = directorStep(dt);
+    if (done) {
+      if (recorder && recorder.state !== 'inactive') recorder.stop();
+      return; // stop the loop; download fires from onstop
+    }
+  } else {
+    update(dt);
+    render();
+  }
+  requestAnimationFrame(frame);
+}
+
+if (FRAMES) {
+  // Deterministic mode: Node steps the timeline 1/30s at a time and grabs
+  // each frame itself. No rAF, no MediaRecorder.
+  resetRun();
+  G.mode = 'playing';
+  window.__step = (dt) => directorStep(dt);
+  window.__directorDone = false;
+} else if (DIRECTOR) {
+  resetRun(); // start playing immediately for the gameplay scene's sake
+  G.mode = 'playing';
+  startRecording().then(() => requestAnimationFrame(frame));
+} else {
+  requestAnimationFrame(frame);
+}
+</script>
+</body>
+</html>
